@@ -1,0 +1,6 @@
+Flag: TAS{2CFCBF10B57470140EB52BA5A1EB20F3803C0C8FEF594B37651F9AE682696065}
+
+How it was solved (on the provided instance 127.0.0.1:2000, Phantom-Relay-Blackout):
+
+Framing stage (reversed frame-codec): server gave 2 records (NONCE, ENCODED_FRAME). Recovered each frame by decoding (inverse of the codec’s rol/xor/permutation), sent both recovered frames, then sent SHA256(rec1_raw || rec2_raw) as hex. Relay accepted and dropped to the isolated guest.
+Guest: uploaded and ran the bundled d3kbus-revenge exploit (same d3kbus.ko/busybox as the D^3CTF revenge base; CRC32C page-cache write patches BusyBox poweroff, kill shell -> root init runs patched poweroff -> prints /flag). Output: the flag above.

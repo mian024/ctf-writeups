@@ -1,0 +1,93 @@
+The Mathematics That Lies (CH-372): Writeup
+
+Category: Crypto | Points: 256 | Flag: TAS{l4tt1c3_0f_l13s_unr4v3l3d_7h3_pr1m3s}
+
+First impressions
+
+The challenge came with a zip of seven files, which looked like a lot for one RSA problem. Most of them turned out to be noise. The TLS logs, the P-256 curve parameters, the OCSP stapling lines and the heartbeat settings are all decoration, and the research notes even say the ECDH part is "unrelated to the RSA parameter generation." The useful files were pubkey.json, encrypted_message.bin, session_data.json, system_params.xml and research_notes.txt.
+
+pubkey.json gives a 2048-bit modulus N with e = 65537. Nothing about that is unusual, so the weakness had to be in how N was generated.
+
+The clues
+
+The research notes read like a developer leaving breadcrumbs. These are the lines that matter:
+
+Note 6: the primes are p_i = next_prime(B·s_i² + s_i + 1). B is a "basis prime" and s_i is a secret seed.
+Note 9: B is stored in system_params.xml under PrimeBasis. It is only 128 bits.
+Note 4: "the sum and product of the generation seeds are present in the session handshake metadata."
+Note 8: the encryption is textbook RSA, with no padding.
+
+The diagnostic log agrees. It says f(x) = B*x^2 + x + 1, the seed bit-length is 448, and it warns that "session metadata contains seed-derived values."
+
+So the primes are deterministic functions of two secret seeds, and the handshake leaks s₁ + s₂ and s₁·s₂.
+
+Finding the leak
+
+session_data.json has two big hex values in the handshake:
+
+session_token is about 449 bits, which is the right size for a sum of two 448-bit numbers.
+auth_tag is about 896 bits, which is the right size for their product.
+
+That fits the note, so I treated them as S = s₁ + s₂ and P = s₁·s₂.
+
+The attack
+
+Knowing the sum and product of two numbers is the same as knowing the roots of a quadratic:
+
+x² − S·x + P = 0
+
+The roots are
+
+s = (S ± √(S² − 4P)) / 2
+
+The discriminant S² − 4P turned out to be a perfect square, so I could take an exact integer square root. That is a good sign the guess was right, since a wrong guess would almost never give a perfect square. It produced two 448-bit seeds, and a check confirmed s₁·s₂ == P.
+
+I then rebuilt the primes using the formula from the notes:
+
+p = next_prime(B·s₁² + s₁ + 1)
+q = next_prime(B·s₂² + s₂ + 1)
+
+Then I checked p*q == N, which returned True. At that point the factorization was confirmed, and the rest was ordinary RSA.
+
+Decrypting
+
+With p and q known:
+
+φ = (p−1)(q−1)
+d = e⁻¹ mod φ
+m = c^d mod N
+
+The plaintext came straight out with no padding to strip, which matches the "textbook RSA" admission in the notes, and the log's "plaintext length: 43 bytes" matches the flag length.
+
+Solver
+python
+import json
+from math import isqrt
+from sympy import nextprime
+
+pk = json.load(open("pubkey.json"))
+sd = json.load(open("session_data.json"))
+
+n = int(pk["n"], 16); e = pk["e"]
+S = int(sd["handshake"]["session_token"], 16)   # s1 + s2
+P = int(sd["handshake"]["auth_tag"], 16)        # s1 * s2
+B = 0xb3d26855127001849d97a5c6ab3660a3          # PrimeBasis from XML
+
+r  = isqrt(S*S - 4*P)
+s1 = (S + r) // 2
+s2 = (S - r) // 2
+
+p = nextprime(B*s1*s1 + s1 + 1)
+q = nextprime(B*s2*s2 + s2 + 1)
+assert p * q == n
+
+c = int.from_bytes(open("encrypted_message.bin", "rb").read(), "big")
+d = pow(e, -1, (p-1)*(q-1))
+print(pow(c, d, n).to_bytes(256, "big").lstrip(b"\0"))
+Takeaways
+
+The RSA math and the 2048-bit modulus were never the problem. The weak point was the surrounding system, in three ways:
+
+Structured primes. Deriving p and q from a small amount of secret data (two seeds and a public polynomial) shrinks the secret space enormously.
+Leaky metadata. Exporting the sum and product of the secret seeds hands over everything an attacker needs. Two such symmetric functions of two unknowns pin them down completely.
+Textbook RSA. Without padding, recovering the factors means recovering the plaintext directly.

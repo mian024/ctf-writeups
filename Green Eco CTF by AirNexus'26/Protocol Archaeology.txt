@@ -1,0 +1,148 @@
+Protocol Archaeology
+
+• Category: Cryptography
+• Points: 1,000
+• Flag: TAS{pr0t0c0l_v1_p0hl1g_h3llm4n_f0r3v3r}
+
+1. Initial Reconnaissance
+
+Extracting the challenge archive yields a collection of artifacts resembling an incident response handoff:
+• capture.log and extra_captures/capture_node01..03.log
+• maintenance_notes.txt
+• README.md
+• server_config.json
+• stp_spec_v2.md
+• client_fragments/stp_client.py.partial
+Rather than a single-script exploit, this is a protocol reconstruction exercise. According to README.md, an internal SecureTunnel Protocol (STP) was used to transmit sensitive data during an infrastructure migration. Our goal is to reverse-engineer the protocol mechanics from the documentation and partial source code, then decrypt the captured traffic.
+
+2. Protocol & Paper Trail Analysis
+
+The v2 specification (stp_spec_v2.md) outlines a standard ephemeral Diffie–Hellman key exchange paired with AES-256-CBC and HMAC-SHA256:
+1. PARAMS: Server distributes the Diffie–Hellman group parameters (p, g).
+2. KEYEX: Client and server exchange public keys.
+3. DATA: Encrypted frames containing a sequence number (seq), a 16-byte iv, AES-256-CBC ciphertext (ct), and an HMAC-SHA256 tag (mac) computed over iv || ct.
+4. Key Derivation (v2): Session keys are derived via HKDF-SHA256, using the session_id as the salt.
+While v2 looks cryptographically sound, server_config.json and maintenance_notes.txt reveal a legacy fallback left active for backward compatibility:
+• server_config.json defines two DH groups:
+	• beta — A modern safe prime group.
+	• alpha — Marked "deprecated": true (deprecation date 2024-03-15), yet still enabled.
+• maintenance_notes.txt documents the legacy v1 behavior:text
+2024-03-15: NOTE: v1 sessions still use simplified KDF:
+            key = SHA256(shared_secret || session_id), truncated to 32 bytes
+2024-03-20: Some clients still connecting with v1. Keeping alpha group active for compatibility.
+Use code with caution.
+• client_fragments/stp_client.py.partial confirms the v2 HKDF logic while redacting the v1 path:python
+def _derive_session_key(self, shared_secret):
+    if self.version == 2:
+        return self._hkdf_derive(shared_secret)
+    else:
+        # Legacy path - see maintenance notes
+        pass  # [REDACTED]
+Use code with caution.
+Inspecting the packet captures confirms that while most sessions negotiate client_version=2 using beta, a few stragglers connect with client_version=1 and are assigned group_id=alpha.
+
+3. Identifying the Vulnerability
+
+Breaking 512-bit Diffie–Hellman over a safe prime (beta) is infeasible, meaning v2 sessions are secure. However, inspecting the prime p for the deprecated alpha group reveals the flaw:
+• beta: p and (p - 1)/2 are both prime (p - 1 = 2 ⋅ q, where q is a 511-bit prime).
+• alpha: p is prime, but p - 1 is completely smooth, factoring into small primes up to 37 bits:
+\(p-1=2\cdot 727121\cdot 1664353\cdot 2611061\cdot 6944387\cdot 13963193\cdot 24914507\cdot 108711899\cdot 179944967\cdot 295669277\cdot 305350427\cdot 1113517499\cdot 3394991603\cdot 6342595657\cdot 6660985157\cdot 13869841151\cdot 31044943883\cdot 57738448123\cdot 104847223289\)
+Because the multiplicative group order p - 1 consists strictly of small prime factors (≤ 37 bits), the Discrete Logarithm Problem collapses under the Pohlig–Hellman algorithm. Instead of solving one 512-bit discrete log, we can solve discrete logs modulo each small prime factor and combine them via the Chinese Remainder Theorem (CRT) in milliseconds.
+
+4. Exploitation & Flag Recovery
+
+
+Attack Chain
+
+1. Parse all log files to isolate sessions using group_id=alpha (client_version=1).
+2. Recover the client's private exponent a from \(\text{client\_pub} \equiv g^a \pmod p\) using Pohlig–Hellman (sympy.ntheory.residue_ntheory.discrete_log).
+3. Compute the shared secret: \(S = \text{server\_pub}^a \pmod p\).
+4. Derive the session key using the v1 KDF (SHA256(minimal_big_endian(S) || session_id)), using the captured HMAC-SHA256 tags as an oracle to confirm byte serialization.
+5. Verify the MAC on each DATA frame and decrypt the AES-256-CBC ciphertext.
+
+Solve Script
+
+python
+import re
+import glob
+import hashlib
+import hmac
+from sympy.ntheory.residue_ntheory import discrete_log
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
+
+def parse(files):
+    sessions, order = {}, []
+    for fn in files:
+        with open(fn, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"\[SESSION ([0-9a-f]+)\] (\w+)(.*)", line.strip())
+                if not m:
+                    continue
+                sid, cmd, rest = m.groups()
+                kv = dict(re.findall(r"(\w+)=(\S+)", rest))
+                if sid not in sessions:
+                    sessions[sid] = {"id": sid, "data": []}
+                    order.append(sid)
+                s = sessions[sid]
+                if cmd == "HELLO":
+                    s["version"] = int(kv["client_version"])
+                elif cmd == "PARAMS":
+                    s["group"] = kv["group_id"]
+                    s["p"] = int(kv["p"], 16)
+                    s["g"] = int(kv["g"], 16)
+                elif cmd == "KEYEX":
+                    if "client_pub" in kv:
+                        s["client_pub"] = int(kv["client_pub"], 16)
+                    if "server_pub" in kv:
+                        s["server_pub"] = int(kv["server_pub"], 16)
+                elif cmd == "DATA":
+                    s["data"].append({
+                        "seq": int(kv["seq"]),
+                        "iv": bytes.fromhex(kv["iv"]),
+                        "ct": bytes.fromhex(kv["ct"]),
+                        "mac": bytes.fromhex(kv["mac"]),
+                    })
+    return sessions, order
+
+files = ["capture.log"] + glob.glob("extra_captures/*.log")
+sessions, order = parse(files)
+
+for sid in order:
+    s = sessions[sid]
+    if s.get("group") != "alpha":
+        continue
+
+    print(f"\n[SESSION {sid}] v{s['version']}")
+
+    # 1. Recover client private exponent via Pohlig-Hellman
+    a = discrete_log(s["p"], s["client_pub"], s["g"])
+
+    # 2. Compute shared secret
+    shared = pow(s["server_pub"], a, s["p"])
+
+    # 3. Derive session key via legacy v1 KDF
+    ss_bytes = shared.to_bytes((shared.bit_length() + 7) // 8, "big")
+    key = hashlib.sha256(ss_bytes + sid.encode()).digest()
+
+    # 4. Verify MAC and decrypt frames
+    for d in s["data"]:
+        mac = hmac.new(key, d["iv"] + d["ct"], hashlib.sha256).digest()
+        ok = hmac.compare_digest(mac, d["mac"])
+        pt = unpad(AES.new(key, AES.MODE_CBC, d["iv"]).decrypt(d["ct"]), 16) if ok else b"<MAC FAIL>"
+        print(f"  seq={d['seq']} mac_ok={ok} :: {pt!r}")
+Use code with caution.
+
+Decrypted Output
+
+Two of the three v1 sessions contained routine administrative chatter (migration notices and compliance reminders). However, session a7f3055d contained the flag:
+text
+[SESSION a7f3055d] v1
+  seq=1 mac_ok=True :: b'Network topology diagram updated in Confluence.'
+  seq=2 mac_ok=True :: b'CLASSIFIED: TAS{pr0t0c0l_v1_p0hl1g_h3llm4n_f0r3v3r} [END TRANSMISSION]'
+Use code with caution.
+
+5. Key Takeaways
+
+• Backward Compatibility Risks: Keeping deprecated cryptographic parameters (alpha) online for legacy clients undermines strong modern defaults (beta), enabling passive traffic decryption without needing an active downgrade attack.
+• Parameter Validation: Diffie–Hellman primes must be safe primes (or have a large prime-order subgroup) to prevent small-subgroup and Pohlig–Hellman discrete logarithm attacks.
