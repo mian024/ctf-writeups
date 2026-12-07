@@ -1,0 +1,98 @@
+# The Silent Carrier — CTF Write-up
+
+## 1. Introduction
+
+The Silent Carrier was a Windows USB forensics challenge in which the main task was to investigate a possible data theft incident. A confidential research document was suspected of being copied to an external USB device.
+
+The challenge provided different types of evidence, including USB registry records, SetupAPI logs, device inventory, shortcut files, file activity records, mount history, and user session information.
+
+The objective was to examine these files, identify the suspicious USB device, find the confidential document, identify the responsible user session, and reconstruct the incident timeline.
+
+## 2. Investigation Process
+
+### Flag 1 — Identifying the Suspicious USB Device
+
+I started by examining the USBSTOR registry records and comparing the connected devices with the authorised device inventory.
+
+Three USB devices were found:
+
+- Kingston DataTraveler 3.0
+- SanDisk Cruzer Blade
+- Generic USB Storage Device
+
+The SanDisk device was marked as an approved employee device. However, the Kingston device had unknown ownership and no matching asset tag in the inventory.
+
+Based on this comparison, I identified the Kingston DataTraveler 3.0 as the suspicious device.
+
+**Finding:** Kingston DataTraveler 3.0
+
+### Flag 2 — Finding the USB Serial Number
+
+Next, I compared the USBSTOR registry entry with the SetupAPI installation log.
+
+Both records contained information about the Kingston device. The serial number matched in both sources, confirming that they referred to the same USB device.
+
+**Finding:** H887507&0
+
+### Flag 3 — Identifying the Confidential Document
+
+After identifying the suspicious USB, I examined the shortcut (.lnk) files inside the Recent Files folder.
+
+The research_document.lnk file pointed to:
+
+`E:\Research\Meridian_Research_Proposal.docx`
+
+I also checked the file activity records, which showed that this document was opened and later copied from the computer to the Kingston USB.
+
+The deleted-file metadata also contained the same filename and its original location.
+
+**Finding:** Meridian_Research_Proposal.docx
+
+### Flag 4 — Identifying the User Session
+
+To identify the user responsible for the file activity, I compared the file_activity.csv records with user_sessions.csv.
+
+The file activity records showed that the confidential document was accessed by user **sana.m**, under session reference **S-104**.
+
+The session information confirmed that Sana's session was active during the file access and copying activities.
+
+Although another user, omar.q, also had an active session during part of this period, his recorded activity involved copying a meeting agenda, not the confidential research document.
+
+**Finding:** sana.m — Session S-104
+
+### Flag 5 — Reconstructing the Incident Timeline
+
+Finally, I combined the information from USBSTOR, SetupAPI, mount history, file activity, deleted-file metadata, and user sessions to reconstruct the complete incident.
+
+The following events were identified:
+
+| Time (PKT) | Event |
+|---|---|
+| 08:42 AM | Kingston USB was first detected by the system. |
+| 08:47 AM | Sana's session (S-104) started. |
+| 08:52 AM | Kingston USB was connected and assigned drive E:. |
+| 08:59 AM | Confidential research document was opened. |
+| 09:00 AM | Document deletion was recorded. |
+| 09:03 AM | Research document was copied from C: to E:. |
+| 09:05 AM | Omar copied the meeting agenda to the USB. |
+| 09:09 AM | Omar's session ended. |
+| 09:15 AM | Kingston USB was disconnected. |
+| 09:18 AM | Sana's session ended. |
+
+This timeline was created by correlating multiple evidence sources instead of depending only on timestamps.
+
+## 3. Final Findings
+
+The investigation identified the following:
+
+- Suspicious USB: Kingston DataTraveler 3.0
+- Serial Number: H887507&0
+- Confidential File: Meridian_Research_Proposal.docx
+- User: sana.m
+- Session ID: S-104
+- Workstation: WS-640
+- USB Drive Letter: E:
+
+## 4. Conclusion
+
+In this challenge, I investigated a simulated USB data theft incident using different Windows forensic artefacts. By comparing USB registry entries, SetupAPI logs, shortcut files, file activity, and user sessions, I was able to identify the suspicious Kingston USB device and the confidential document copied to it. I also identified the user session associated with the file activity and reconstructed the incident timeline. This challenge helped me understand how different forensic evidence sources can be combined to investigate a possible data theft incident.
