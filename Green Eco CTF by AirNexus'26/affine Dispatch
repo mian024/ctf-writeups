@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""
+Affine Dispatch (CH-309) - full solver
+
+What the challenge gives:
+  - machine.pyc   (CPython 3.12)
+  - target.json   (69 integers, the expected output)
+  - USAGE.txt
+
+Recovered logic (from disassembling machine.pyc):
+  CONFIG = {'a': 29, 'k': [69 values], 'p': [69], 'q': [16], 's': 1535024660}
+  def forward(b, c):
+      return [(x * c['a'] + c['k'][i]) & 255 for i, x in enumerate(b)]
+  main: accept iff len(ticket) == 69 and forward(ticket.encode(), CONFIG) == target
+
+Solve:
+  y_i = (a * x_i + k_i) mod 256  =>  x_i = ((y_i - k_i) * a^{-1}) mod 256
+  gcd(29, 256) == 1, and inv(29, 256) == 53 (since 29*53 = 1537 ≡ 1 mod 256).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import marshal
+from pathlib import Path
+
+
+def load_code_from_pyc(pyc_path: Path):
+    """Load a code object from a .pyc file (skips the 16-byte 3.7+ header)."""
+    data = pyc_path.read_bytes()
+    # Python 3.7+ .pyc header: 4 (magic) + 4 (flags) + 8 (mtime/hash) = 16 bytes.
+    return marshal.loads(data[16:])
+
+
+def extract_config(code) -> dict:
+    """
+    Pull CONFIG values from the module's constants.
+
+    Module co_consts layout (as disassembled with xdis):
+      0: 0
+      1: None
+      2: ('Path',)
+      3: 29                                  -> a
+      4: (209, ..., 17)                      -> k (69 values)
+      5: (66, ..., 68)                       -> p (69 values, unused by forward)
+      6: (4, 2, 9, 13, 7, 0, 8, 11, 15, 1, 6, 10, 3, 14, 5, 12) -> q (unused)
+      7: 1535024660                          -> s (unused)
+      8: ('a', 'k', 'p', 'q', 's')
+      9: <code object forward ...>
+      ...
+    """
+    consts = code.co_consts
+    return {
+        "a": consts[3],
+        "k": list(consts[4]),
+        "p": list(consts[5]),
+        "q": list(consts[6]),
+        "s": consts[7],
+    }
+
+
+def forward(ticket_bytes: bytes, cfg: dict) -> list[int]:
+    """The challenge's forward transform (reconstructed from disassembly)."""
+    a, k = cfg["a"], cfg["k"]
+    return [(x * a + k[i]) & 0xFF for i, x in enumerate(ticket_bytes)]
+
+
+def invert(target: list[int], cfg: dict) -> bytes:
+    """Invert y_i = (a*x_i + k_i) mod 256."""
+    a, k = cfg["a"], cfg["k"]
+    if len(target) != len(k):
+        raise ValueError(f"length mismatch: target={len(target)} k={len(k)}")
+    inv_a = pow(a, -1, 256)  # modular inverse; valid because gcd(a,256)==1
+    return bytes(((y - k[i]) * inv_a) & 0xFF for i, y in enumerate(target))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Solve Affine Dispatch (CH-309)")
+    ap.add_argument(
+        "dir",
+        nargs="?",
+        default="affine-dispatch",
+        help="Directory containing machine.pyc and target.json (default: affine-dispatch)",
+    )
+    args = ap.parse_args()
+
+    base = Path(args.dir)
+    pyc_path = base / "machine.pyc"
+    target_path = base / "target.json"
+
+    code = load_code_from_pyc(pyc_path)
+    cfg = extract_config(code)
+    target = json.loads(target_path.read_text())
+
+    print("[*] config: a=%s, len(k)=%d, len(p)=%d, len(q)=%d, s=%s" % (
+        cfg["a"], len(cfg["k"]), len(cfg["p"]), len(cfg["q"]), cfg["s"]))
+    print("[*] target length:", len(target))
+
+    inv_a = pow(cfg["a"], -1, 256)
+    print("[*] inv(a) mod 256 =", inv_a)
+
+    ticket = invert(target, cfg)
+    print("[*] ticket bytes:", list(ticket))
+    print("[*] ticket:", ticket.decode())
+
+    # Verify against the reconstructed forward transform.
+    check = forward(ticket, cfg)
+    print("[*] forward(ticket) == target:", check == target)
+
+    # Extra sanity: confirm the flag shape.
+    s = ticket.decode()
+    assert s.startswith("TAS{") and s.endswith("}") and len(s) == 69
+    assert all(c in "0123456789ABCDEF" for c in s[4:-1])
+    print("[+] VERIFIED")
+    print()
+    print("FLAG:", s)
+
+
+if __name__ == "__main__":
+    main()
